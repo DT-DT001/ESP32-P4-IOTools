@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/sdkconfig.generated*
+/artifacts/
+/qa/
+/ESP32-P4-Workbench.exe
+/ESP32-P4-Workbench.exe.pending
+/ESP32-P4-Workbench-*.exe
+/ESP32-P4-Workbench-*.exe.pending

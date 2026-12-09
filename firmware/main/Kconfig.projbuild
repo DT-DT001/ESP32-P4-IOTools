@@ -1,0 +1,18 @@
+menu "DT P4 Tool board profile"
+    config P4_TOOL_PROTECT_EPD
+        bool "Reserve GPIO2 through GPIO7 for the connected EPD"
+        default y
+        help
+            Disable for a bare board with no devices on those pads.
+
+    config P4_TOOL_PROTECT_STRAPS
+        bool "Reserve GPIO34 and GPIO36 boot strapping pads"
+        default y
+        help
+            GPIO35 remains protected for the USB/UART automatic programming circuit.
+            GPIO37 and GPIO38 remain reserved for the control link.
+
+    config P4_TOOL_PROTECT_USB_JTAG
+        bool "Reserve GPIO24 and GPIO25 for USB Serial/JTAG"
+        default y
+endmenu
