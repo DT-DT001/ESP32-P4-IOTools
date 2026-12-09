@@ -23,3 +23,7 @@ void signals_caps(cJSON *out);
 bool buses_command(const char *cmd, const cJSON *req, cJSON *out);
 esp_err_t buses_release(const char *owner);
 void buses_caps(cJSON *out);
+bool audio_command(const char *cmd, const cJSON *req, cJSON *out);
+esp_err_t audio_release(const char *owner);
+void audio_caps(cJSON *out);
+void audio_state(cJSON *resources);

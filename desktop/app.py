@@ -34,12 +34,12 @@ else:
 CAPS_FALLBACK = {
     "pins": list(range(55)), "reserved": [], "adc_pins": list(range(16, 24)) + list(range(49, 55)),
     "ledc_channels": list(range(8)), "mcpwm_channels": list(range(12)), "i2c_ports": [0, 1],
-    "spi_hosts": [2, 3], "uart_ports": [1, 2, 3, 4, 5],
+    "spi_hosts": [2, 3], "uart_ports": [1, 2, 3, 4, 5], "i2s_ports": [0, 1, 2],
 }
 
 TITLES = {
     "overview": "资源总览", "gpio": "数字 IO", "adc": "模拟采样", "pwm": "PWM 输出",
-    "i2c": "I²C 总线", "spi": "SPI 总线", "uart": "UART 串口",
+    "i2c": "I²C 总线", "spi": "SPI 总线", "uart": "UART 串口", "i2s": "I²S 音频",
 }
 
 
@@ -1998,6 +1998,552 @@ class Uart(Page):
                          timeout=min(self.timeout.value(), 100) if quiet else self.timeout.value())
 
 
+class I2s(Page):
+    MODES = {"std": "标准 I²S", "tdm": "TDM 多时隙", "pdm_raw": "PDM 原始位流", "pdm_pcm": "PDM / PCM 转换"}
+    FORMATS = {"philips": "Philips I²S", "msb": "MSB / 左对齐", "pcm_short": "PCM 短帧", "pcm_long": "PCM 长帧"}
+    DIRECTIONS = {"tx": "发送 · TX", "rx": "接收 · RX", "duplex": "双向 · TX + RX"}
+    PINS = ("bclk", "ws", "dout", "din", "mclk")
+
+    def __init__(self, window):
+        super().__init__(window, "i2s", "配置 I²S 时钟与数据线。按帧发送和采集，用于核对数字音频器件、时序和接线。")
+        self._port = None
+        self._drafts = {}
+        self._captures = {}
+        self._pending = set()
+        self._confirmed = {}
+        self._restoring = False
+        self.selector = QComboBox()
+        self.selector.setAccessibleName("I²S 控制器")
+        self.selector.setMinimumWidth(146)
+        self.bus_status = label("", "muted", True)
+        top, heading = card("控制器")
+        header = row(self.selector, self.bus_status)
+        header.setStretch(1, 1)
+        heading.addLayout(header)
+        self.layout.addWidget(top)
+
+        left, right = self.pairs()
+        config_box, config_layout = card("控制配置")
+        self.config_tabs = CompactTabs()
+        config_layout.addWidget(self.config_tabs)
+        left.addWidget(config_box)
+        left.addStretch()
+        timing, timing_layout = QWidget(), QVBoxLayout()
+        timing.setLayout(timing_layout)
+        timing_layout.setContentsMargins(0, 4, 0, 0)
+        self.mode = combo([(caption, key) for key, caption in self.MODES.items()])
+        self.role = combo([("主机 · 输出 BCLK", "master"), ("从机 · 接收 BCLK", "slave")])
+        self.direction = combo([(caption, key) for key, caption in self.DIRECTIONS.items()], "duplex")
+        self.framing = combo([(caption, key) for key, caption in self.FORMATS.items()])
+        self.rate = number(1000, 384000, 48000, " Hz")
+        self.rate_hint = label("", "small", True)
+        self.bits = combo([(f"{bits} 位", bits) for bits in (8, 16, 24, 32)], 16)
+        self.slot_bits = combo([("自动", 0)] + [(f"{bits} 位", bits) for bits in (8, 16, 24, 32)])
+        self.channels = combo([("单声道", 1), ("双声道", 2)], 2)
+        self.slot = combo([("左", "left"), ("右", "right"), ("左右", "both")], "both")
+        self.slots = number(2, 16, 4)
+        self.slot_mask = QLineEdit("0xF")
+        self.slot_mask.setToolTip("位 0 对应第 1 个时隙，位 1 对应第 2 个时隙，依此类推。支持 0x 开头的十六进制。")
+        self.mclk_multiple = combo([])
+        self.clock_source = combo([])
+        self.timing_form = form([("传输模式", self.mode), ("时钟角色", self.role), ("数据方向", self.direction),
+                                 ("速率", self.rate), ("有效位宽", self.bits), ("声道", self.channels),
+                                 ("TDM 时隙总数", self.slots), ("TDM 启用掩码", self.slot_mask)])
+        timing_layout.addLayout(self.timing_form)
+        timing_layout.addWidget(self.rate_hint)
+
+        wiring, wiring_layout = QWidget(), QVBoxLayout()
+        wiring.setLayout(wiring_layout)
+        wiring_layout.setContentsMargins(0, 4, 0, 0)
+        self.bclk, self.ws, self.dout, self.din, self.mclk = (self.pin(-1, optional=True) for _ in self.PINS)
+        self.pin_form = form([("BCLK", self.bclk), ("WS / LRCK", self.ws), ("DOUT", self.dout),
+                              ("DIN", self.din), ("MCLK（可选）", self.mclk)])
+        self.loopback = checkbox("片内回环（DIN 与 DOUT 共用 GPIO）")
+        self.invert_bclk, self.invert_ws, self.invert_mclk = (checkbox(f"反相 {signal}") for signal in ("BCLK", "WS", "MCLK"))
+        wiring_layout.addLayout(self.pin_form)
+        wiring_layout.addWidget(self.loopback)
+        wiring_layout.addLayout(row(self.invert_bclk, self.invert_ws))
+        wiring_layout.addWidget(self.invert_mclk)
+        self.apply_button = self.action("应用并启动", self.configure, "primary")
+        self.check_button = self.action("检查引脚", self.check_pins)
+        self.release_button = self.action("释放控制器", self.free)
+        wiring_layout.addLayout(row(self.check_button, None))
+
+        advanced, advanced_layout = QWidget(), QVBoxLayout()
+        advanced.setLayout(advanced_layout)
+        advanced_layout.setContentsMargins(0, 4, 0, 0)
+        self.advanced_form = form([("帧格式", self.framing), ("时隙位宽", self.slot_bits), ("声道时隙", self.slot),
+                                    ("MCLK 倍率", self.mclk_multiple), ("时钟源", self.clock_source)])
+        advanced_layout.addLayout(self.advanced_form)
+        self.config_tabs.addTab(timing, "模式")
+        self.config_tabs.addTab(wiring, "引脚")
+        self.config_tabs.addTab(advanced, "高级时序")
+        config_layout.addLayout(row(self.apply_button, self.release_button, None))
+
+        playback, tx = card("发送样本", "直接填写 HEX，或导入一小段原始 PCM / PDM 数据。按设备格式打包，低字节在前。")
+        self.editor = QPlainTextEdit()
+        self.editor.setAccessibleName("发送样本 HEX")
+        self.editor.setPlaceholderText("01 00 FF FF 00 01 00 FF")
+        self.editor.setFixedHeight(95)
+        self.payload_count = label("", "small")
+        self.import_button = button("导入原始数据", self.import_payload)
+        self.pattern_button = button("填入测试帧", self.fill_pattern)
+        self.write_button = self.action("发送", self.send_data, "primary")
+        self.exchange_button = self.action("回环校验", self.exchange)
+        tx.addWidget(self.editor)
+        tx.addWidget(self.payload_count)
+        tx.addLayout(row(self.import_button, self.pattern_button))
+        tx.addLayout(row(self.write_button, self.exchange_button, None))
+        right.addWidget(playback)
+
+        capture, rx = card("接收与状态", "通过控制串口读写有限长度的数据块。")
+        self.frames = number(1, 2048, 16, " 帧")
+        self.timeout = number(0, 500, 250, " ms")
+        self.start_button = self.action("启动", self.start)
+        self.stop_button = self.action("停止", self.stop)
+        self.status_button = self.action("读取状态", self.read_status)
+        self.read_button = self.action("采集", self.read_data, "primary")
+        self.save_button = button("保存原始数据", self.save_capture)
+        rx.addLayout(form([("采集长度", self.frames), ("收发超时", self.timeout)]))
+        rx.addLayout(row(self.read_button, self.save_button, None))
+        rx.addLayout(row(self.start_button, self.stop_button, self.status_button))
+        right.addWidget(capture)
+        self.result_card(right, "I²S 响应")
+        right.addStretch()
+
+        self.widgets = dict(mode=self.mode, role=self.role, direction=self.direction, format=self.framing,
+                            rate=self.rate, bits=self.bits, slot_bits=self.slot_bits, channels=self.channels,
+                            slot=self.slot, slots=self.slots, slot_mask=self.slot_mask, mclk_multiple=self.mclk_multiple,
+                            clock_source=self.clock_source,
+                            bclk=self.bclk, ws=self.ws, dout=self.dout, din=self.din, mclk=self.mclk,
+                            invert_bclk=self.invert_bclk, invert_ws=self.invert_ws,
+                            invert_mclk=self.invert_mclk, loopback=self.loopback)
+        self.selector.currentIndexChanged.connect(self._select_port)
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        for widget in (self.role, self.direction, self.channels, self.framing, self.mclk):
+            widget.currentIndexChanged.connect(self._sync_controls)
+        self.loopback.toggled.connect(self._sync_controls)
+        self.editor.textChanged.connect(self._update_payload)
+
+    def current_owner(self):
+        return f"i2s:{self.selector.currentData()}"
+
+    def select_owner(self, owner):
+        port = owner.removeprefix("i2s:")
+        if port.isdecimal():
+            index = self.selector.findData(int(port))
+            if index >= 0:
+                self.selector.setCurrentIndex(index)
+
+    def populate_pin(self, widget, default, kind, optional):
+        super().populate_pin(widget, default, kind, optional)
+        if not hasattr(self, "selector"):
+            return
+        for index in range(1, widget.count()):
+            pin = widget.itemData(index)
+            owner = self.window.owners.get(str(pin))
+            if owner and owner != self.current_owner():
+                widget.model().item(index).setEnabled(False)
+
+    def refresh(self):
+        ports = self.window.caps["i2s_ports"]
+        entries = [(f"I²S {port}", port) for port in ports]
+        if entries != [(self.selector.itemText(index), self.selector.itemData(index)) for index in range(self.selector.count())]:
+            refill(self.selector, entries)
+        self.selector.setEnabled(bool(ports))
+        self.selector.setPlaceholderText("未提供 I²S")
+        if not self.window.online:
+            self._pending.clear()
+        self._confirmed.clear()
+        multiples = self.window.limits.get("i2s_mclk_multiples", [0, 128, 192, 256, 384, 512, 576, 768, 1024, 1152])
+        refill(self.mclk_multiple, [(f"{value}×" if value else "自动", value) for value in multiples], 0)
+        clock_labels = {"default": "自动", "xtal": "晶振 · XTAL", "apll": "音频锁相环 · APLL"}
+        clocks = self.window.limits.get("i2s_clock_sources", list(clock_labels))
+        refill(self.clock_source, [(clock_labels.get(key, key), key) for key in clocks], "default")
+        self.timeout.setMaximum(self.window.limits.get("i2s_max_timeout", 500))
+        super().refresh()
+        if self._port != self.selector.currentData():
+            self._select_port()
+        else:
+            self.load_resource()
+
+    def _active(self, port):
+        return self._confirmed.get(port, self.window.resource_configs.get(f"i2s:{port}", {}))
+
+    def _select_port(self):
+        port = self.selector.currentData()
+        if self._port == port:
+            return
+        if self._port is not None:
+            self._drafts[self._port] = self._form_values() | dict(
+                payload=self.editor.toPlainText(), capture_frames=self.frames.value(), timeout_ms=self.timeout.value())
+        self._port = port
+        for args in self.pin_fields:
+            self.populate_pin(*args)
+        active = self._active(port)
+        draft = self._drafts.get(port, {})
+        self.apply_resource(self._defaults(port) | draft | active)
+        self.editor.setPlainText(draft.get("payload", ""))
+        self.frames.setValue(draft.get("capture_frames", 16))
+        self.timeout.setValue(draft.get("timeout_ms", 250))
+        self.result.clear()
+        self._sync_controls()
+
+    @staticmethod
+    def _defaults(port):
+        preferred = {0: (10, 11, 12, 13), 1: (14, 15, 16, 17), 2: (18, 19, 20, 21)}
+        bclk, ws, dout, din = preferred.get(port, preferred[0])
+        return dict(mode="std", role="master", direction="duplex", format="philips", rate=48000, bits=16,
+                    slot_bits=0, channels=2, slot="both", slots=4, slot_mask="0xF", mclk_multiple=0, clock_source="default",
+                    bclk=bclk, ws=ws, dout=dout, din=din, mclk=-1, loopback=False,
+                    invert_bclk=False, invert_ws=False, invert_mclk=False)
+
+    def _form_values(self):
+        return dict(mode=self.mode.currentData(), role=self.role.currentData(), direction=self.direction.currentData(),
+                    format=self.framing.currentData(), rate=self.rate.value(), bits=self.bits.currentData(),
+                    slot_bits=self.slot_bits.currentData(), channels=self.channels.currentData(), slot=self.slot.currentData(),
+                    slots=self.slots.value(), slot_mask=self.slot_mask.text(), mclk_multiple=self.mclk_multiple.currentData(),
+                    clock_source=self.clock_source.currentData(),
+                    **{key: self.widgets[key].currentData() for key in self.PINS},
+                    invert_bclk=self.invert_bclk.isChecked(), invert_ws=self.invert_ws.isChecked(),
+                    invert_mclk=self.invert_mclk.isChecked(), loopback=self.loopback.isChecked())
+
+    def load_resource(self):
+        active = self._active(self.selector.currentData())
+        if active:
+            self.apply_resource(active)
+        else:
+            self._sync_controls()
+
+    def apply_resource(self, config):
+        self._restoring = True
+        try:
+            set_fields(config, {"mode": self.mode})
+            self._configure_range(reset=False)
+            config = {**config}
+            self.slots.setMinimum(1 if config.get("format", self.framing.currentData()) == "pcm_short" else 2)
+            if type(config.get("slot_mask")) is int:
+                config["slot_mask"] = f"0x{config['slot_mask']:X}"
+            for key in self.PINS:
+                if key in config and self.widgets[key].findData(config[key]) < 0:
+                    config[key] = -1
+            set_fields(config, self.widgets)
+        finally:
+            self._restoring = False
+        self._sync_controls()
+
+    def _mode_changed(self):
+        if self._restoring:
+            return
+        self._configure_range(reset=True)
+        self._sync_controls()
+
+    def _configure_range(self, *, reset):
+        mode = self.mode.currentData()
+        limits = self.window.limits
+        if mode == "pdm_raw":
+            low, high, standard = limits.get("i2s_pdm_raw_min_rate", 512000), limits.get("i2s_pdm_raw_max_rate", 5000000), 1536000
+            note = "设置 PDM 原始数据速率。主机输出的 CLK 为设置值的 2 倍。"
+        elif mode == "pdm_pcm":
+            low, high, standard = limits.get("i2s_pdm_pcm_min_rate", 8000), limits.get("i2s_pdm_pcm_max_rate", 96000), 24000
+            note = "设置 PCM 采样率。PDM 与 16 位 PCM 由 I²S 0 硬件转换。"
+        else:
+            low, high, standard = limits.get("i2s_min_rate", 1000), limits.get("i2s_max_rate", 384000), 48000
+            note = "设置音频帧率。从机模式由外部 WS 和 BCLK 决定实际速度。"
+        previous = self.rate.value()
+        self.rate.setRange(low, high)
+        if reset and not low <= previous <= high:
+            self.rate.setValue(standard)
+        self.rate_hint.setText(note)
+
+    @staticmethod
+    def _allow(widget, option, allowed, fallback):
+        index = widget.findData(option)
+        widget.model().item(index).setEnabled(allowed)
+        if not allowed and widget.currentIndex() == index:
+            widget.blockSignals(True)
+            widget.setCurrentIndex(widget.findData(fallback))
+            widget.blockSignals(False)
+
+    def _sync_controls(self):
+        if self._restoring:
+            return
+        port = self.selector.currentData()
+        mode = self.mode.currentData()
+        limits = self.window.limits
+        modes = limits.get("i2s_modes", list(self.MODES))
+        for item in self.MODES:
+            allowed = item in modes and (item != "pdm_pcm" or port in limits.get("i2s_pdm_pcm_ports", [0]))
+            self._allow(self.mode, item, allowed, "std")
+        if mode != self.mode.currentData():
+            mode = self.mode.currentData()
+            self._configure_range(reset=True)
+        pdm, tdm = mode.startswith("pdm_"), mode == "tdm"
+        self._allow(self.direction, "duplex", not pdm, "rx")
+        self._allow(self.framing, "pcm_long", tdm, "philips")
+        direction = self.direction.currentData()
+        stereo = self.channels.currentData() == 2
+        self._allow(self.slot, "left", not stereo, "both")
+        self._allow(self.slot, "right", not stereo, "both")
+        self._allow(self.slot, "both", stereo or not pdm or direction == "tx", "left")
+        self.slots.setMinimum(1 if self.framing.currentData() == "pcm_short" else 2)
+        use_loopback = not pdm and direction == "duplex"
+        loopback_enabled = use_loopback and self.loopback.isChecked()
+        self.timing_form.setRowVisible(self.bits, not pdm)
+        for widget in (self.framing, self.slot_bits, self.mclk_multiple):
+            self.advanced_form.setRowVisible(widget, not pdm)
+        for widget in (self.slots, self.slot_mask):
+            self.timing_form.setRowVisible(widget, tdm)
+        self.timing_form.setRowVisible(self.channels, not tdm)
+        self.advanced_form.setRowVisible(self.slot, not tdm and not stereo and (not pdm or direction == "rx"))
+        self.pin_form.labelForField(self.bclk).setText("CLK" if pdm else "BCLK")
+        self.pin_form.setRowVisible(self.ws, not pdm)
+        self.pin_form.setRowVisible(self.mclk, not pdm)
+        self.pin_form.setRowVisible(self.dout, direction in {"tx", "duplex"})
+        self.pin_form.setRowVisible(self.din, direction in {"rx", "duplex"} and not loopback_enabled)
+        self.loopback.setVisible(use_loopback)
+        self.invert_ws.setVisible(not pdm)
+        self.invert_mclk.setVisible(not pdm and self.mclk.currentData() != -1)
+
+        active = self._active(port)
+        online = self.window.online and port is not None
+        ready = online and port not in self._pending
+        configured = bool(active)
+        running = online and bool(active.get("running"))
+        for widget in self.widgets.values():
+            widget.setEnabled(not configured and port is not None and port not in self._pending)
+        for widget in (self.apply_button, self.check_button):
+            widget.setEnabled(ready and not configured)
+        for widget in (self.release_button, self.status_button):
+            widget.setEnabled(ready and configured)
+        self.start_button.setEnabled(ready and configured and not running)
+        self.stop_button.setEnabled(ready and running)
+        self.write_button.setEnabled(ready and running and active.get("direction") in {"tx", "duplex"})
+        self.read_button.setEnabled(ready and running and active.get("direction") in {"rx", "duplex"})
+        active_loopback = bool(active.get("loopback")) and active.get("role") == "master"
+        self.exchange_button.setEnabled(ready and running and active_loopback)
+        self.exchange_button.setVisible((loopback_enabled and self.role.currentData() == "master") or active_loopback)
+        self.pattern_button.setEnabled(configured and active.get("direction") in {"tx", "duplex"})
+        self.save_button.setEnabled(bool(self._captures.get(port)))
+        maximum = limits.get("i2s_max_bytes", 2048)
+        self.frames.setMaximum(max(1, maximum // max(1, active.get("frame_bytes", 1))))
+        self._update_payload()
+
+        if not self.window.online:
+            text = "连接设备后可启动控制器。"
+        elif port is None:
+            text = "当前固件未提供 I²S 控制。升级到支持 I²S 的版本后即可使用。"
+        elif port in self._pending:
+            text = f"I²S {port} · 正在执行命令"
+        elif configured:
+            text = f"{'运行中' if running else '已停止'}  ·  {self.MODES.get(active.get('mode'), 'I²S')}"
+            text += "  ·  从机" if active.get("role") == "slave" else "  ·  主机"
+            if active.get("rate"):
+                prefix = "参考 " if active.get("role") == "slave" else ""
+                text += f"  ·  {prefix}{active['rate']:,} Hz"
+            if active.get("frame_bytes"):
+                text += f"  ·  {active['frame_bytes']} B/帧"
+        else:
+            text = f"I²S {port} · 未配置"
+        self.bus_status.setText(text)
+
+    def configuration(self):
+        fields = self._form_values()
+        pdm = fields["mode"].startswith("pdm_")
+        tdm = fields["mode"] == "tdm"
+        direction = fields["direction"]
+        fields["loopback"] = not pdm and direction == "duplex" and fields["loopback"]
+        if pdm:
+            fields.update(format="philips", bits=16, slot_bits=0, ws=-1, mclk=-1, mclk_multiple=0,
+                          invert_ws=False, invert_mclk=False)
+        if direction == "rx":
+            fields["dout"] = -1
+        if direction == "tx":
+            fields["din"] = -1
+        if fields["loopback"]:
+            fields["din"] = fields["dout"]
+        if fields["mclk"] == -1:
+            fields["invert_mclk"] = False
+        if tdm:
+            maximum = (1 << fields["slots"]) - 1
+            fields["slot_mask"] = read_int(self.slot_mask, maximum)
+            if fields["slot_mask"] == 0:
+                raise ValueError("TDM 至少需要启用一个时隙。")
+        else:
+            fields["slot_mask"] = 0
+        if fields["slot_bits"] and fields["slot_bits"] < fields["bits"]:
+            raise ValueError("时隙位宽需要大于或等于有效位宽。")
+
+        required = {"bclk" if not pdm else "clk": fields["bclk"]}
+        if not pdm:
+            required["ws"] = fields["ws"]
+        if direction != "rx":
+            required["dout"] = fields["dout"]
+        if direction != "tx":
+            required["din"] = fields["din"]
+        missing = [signal.upper() for signal, pin in required.items() if pin is None or pin < 0]
+        if missing:
+            raise ValueError(f"请分配以下信号的引脚 {', '.join(missing)}。")
+        pins = [fields[key] for key in self.PINS if fields[key] is not None and fields[key] >= 0]
+        if len(set(pins)) != len(pins) - int(fields["loopback"]):
+            raise ValueError("I²S 的信号引脚必须互不重复，片内回环时可共用数据引脚。")
+        for pin in pins:
+            owner = self.window.owners.get(str(pin))
+            if owner and owner != self.current_owner():
+                raise ValueError(f"GPIO {pin} 已被 {owner} 占用。")
+        return fields
+
+    def _feedback(self, text):
+        self.result.setPlainText(text)
+        self.window.status(text, error=True)
+
+    def _send(self, command, fields=None, *, update=None, mutation=False):
+        port = self.selector.currentData()
+        if port is None or port in self._pending or not self.window.online:
+            return
+        fields = fields or {}
+        self._pending.add(port)
+        self._sync_controls()
+
+        def completed(reply):
+            self._pending.discard(port)
+            if reply.get("ok") and update is not None:
+                self._confirmed[port] = update(reply)
+            if isinstance(reply.get("data"), str) and reply["data"]:
+                self._captures[port] = bytes.fromhex(reply["data"])
+            if self.selector.currentData() == port:
+                self.show_reply(reply)
+            self._sync_controls()
+            if mutation and self.window.online:
+                self.window.read_state()
+
+        self.window.send(command, completed, timeout_ms=fields.get("timeout", 0) + 4500, **fields)
+
+    def configure(self):
+        try:
+            fields = self.configuration()
+        except ValueError as error:
+            self._feedback(str(error))
+            return
+        self._send("i2s.config", {"port": self.selector.currentData(), **fields},
+                   update=lambda reply: fields | reply, mutation=True)
+
+    def check_pins(self):
+        def pins():
+            config = self.configuration()
+            return list(dict.fromkeys(config[key] for key in self.PINS))
+
+        self.preflight(self.current_owner(), pins)
+
+    def free(self):
+        self._send("release", {"owner": self.current_owner()}, update=lambda _: {}, mutation=True)
+
+    def _state_command(self, command, *, mutation=False):
+        port = self.selector.currentData()
+
+        def update(reply):
+            return {} if reply.get("configured") is False else self._active(port) | reply
+
+        self._send(command, {"port": port}, update=update, mutation=mutation)
+
+    def start(self):
+        self._state_command("i2s.start", mutation=True)
+
+    def stop(self):
+        self._state_command("i2s.stop", mutation=True)
+
+    def read_status(self):
+        self._state_command("i2s.status")
+
+    def _update_payload(self):
+        maximum = self.window.limits.get("i2s_max_bytes", 2048)
+        try:
+            amount = len(decode_payload(self.editor.toPlainText()))
+        except ValueError:
+            self.payload_count.setText("HEX 输入不完整")
+            return
+        frame = self._active(self.selector.currentData()).get("frame_bytes", 0)
+        detail = f"  ·  {amount // frame} 帧" if frame and not amount % frame else "  ·  帧长度不完整" if frame else ""
+        self.payload_count.setText(f"{amount} / {maximum} B" + ("  ·  超出范围" if amount > maximum else detail))
+
+    def _send_samples(self, command):
+        port = self.selector.currentData()
+        try:
+            data = decode_payload(self.editor.toPlainText())
+            maximum = self.window.limits.get("i2s_max_bytes", 2048)
+            frame = self._active(port).get("frame_bytes", 0)
+            if not frame or not data or len(data) > maximum or len(data) % frame:
+                raise ValueError(f"发送数据需要包含完整帧，每帧 {frame} 字节，单次最多 {maximum} 字节。")
+        except ValueError as error:
+            self._feedback(str(error))
+            return
+        self._send(command, dict(port=port, data=data.hex(), timeout=self.timeout.value()),
+                   mutation=command == "i2s.exchange")
+
+    def send_data(self):
+        self._send_samples("i2s.write")
+
+    def exchange(self):
+        if not self.editor.toPlainText().strip():
+            self.fill_pattern()
+        self._send_samples("i2s.exchange")
+
+    def read_data(self):
+        port = self.selector.currentData()
+        frame = self._active(port).get("frame_bytes", 0)
+        if frame:
+            self._send("i2s.read", dict(port=port, length=self.frames.value() * frame, timeout=self.timeout.value()))
+
+    def import_payload(self):
+        file, _ = QFileDialog.getOpenFileName(self, "导入原始样本", "", "原始数据 (*.pcm *.bin *.raw);;所有文件 (*)")
+        if not file:
+            return
+        maximum = self.window.limits.get("i2s_max_bytes", 2048)
+        try:
+            with Path(file).open("rb") as stream:
+                data = stream.read(maximum + 1)
+            if len(data) > maximum:
+                raise ValueError(f"单次最多发送 {maximum} 字节，请选择更小的数据文件。")
+        except (OSError, ValueError) as error:
+            self._feedback(str(error))
+            return
+        self.editor.setPlainText(data.hex(" ").upper())
+
+    def fill_pattern(self):
+        frame = self._active(self.selector.currentData()).get("frame_bytes", 0)
+        pattern = bytes((index * 31 + 7) & 0xFF for index in range(frame * 4))
+        self.editor.setPlainText(pattern.hex(" ").upper())
+
+    def save_capture(self):
+        data = self._captures.get(self.selector.currentData())
+        if not data:
+            return
+        file, _ = QFileDialog.getSaveFileName(self, "保存原始样本", "i2s-capture.pcm", "原始数据 (*.pcm *.bin *.raw)")
+        if file:
+            try:
+                Path(file).write_bytes(data)
+            except OSError as error:
+                self._feedback(str(error))
+                return
+            self.window.status(f"已保存 {len(data)} 字节 I²S 样本。")
+
+    def show_reply(self, reply):
+        if not isinstance(reply.get("data"), str):
+            if not reply.get("ok") and reply.get("written"):
+                self.result.setPlainText(f"已写入 {reply['written']} 字节\n{reply.get('error', '')}\n{reply.get('code', '')}")
+                return
+            super().show_reply(reply)
+            return
+        data = bytes.fromhex(reply["data"])
+        text = [f"接收 {len(data)} 字节"]
+        if not reply.get("ok"):
+            text.extend((reply.get("error", "命令失败"), reply.get("code", "")))
+        if "matches" in reply:
+            text.append("回环校验通过" if reply["matches"] else "回环样本与发送数据不一致")
+        text.extend(f"{index:04X}  {data[index:index + 16].hex(' ').upper()}" for index in range(0, len(data), 16))
+        self.result.setPlainText("\n".join(text))
+
+
 class MainWindow(QMainWindow):
     def __init__(self, link=None, settings=None):
         super().__init__()
@@ -2038,7 +2584,7 @@ class MainWindow(QMainWindow):
         stack.addWidget(self.make_header())
         self.pages_stack = QStackedWidget()
         stack.addWidget(self.pages_stack, 1)
-        for page in (Overview(self), Digital(self), Analog(self), Pwm(self), I2c(self), Spi(self), Uart(self)):
+        for page in (Overview(self), Digital(self), Analog(self), Pwm(self), I2c(self), Spi(self), Uart(self), I2s(self)):
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -2277,13 +2823,14 @@ class MainWindow(QMainWindow):
     def load_caps(self, reply):
         if not self.link.is_open():
             return
-        keys = set(CAPS_FALLBACK)
+        keys = set(CAPS_FALLBACK) - {"i2s_ports"}
         if not reply.get("ok") or not all(isinstance(reply.get(key), list) for key in keys):
             self.link.close()
             self.status("设备未返回完整的引脚及外设能力。", error=True)
             return
         self.caps = {key: reply[key] for key in keys}
-        self.limits = {key: value for key, value in reply.items() if key not in keys}
+        self.caps["i2s_ports"] = reply.get("i2s_ports") if isinstance(reply.get("i2s_ports"), list) else []
+        self.limits = {key: value for key, value in reply.items() if key not in self.caps}
         if type(reply.get("max_request_bytes")) is int and reply["max_request_bytes"] > 0:
             self.link.max_request_bytes = min(16_383, reply["max_request_bytes"])
         self.reserved_reasons = reply.get("reserved_reasons", {})

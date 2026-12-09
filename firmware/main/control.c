@@ -264,6 +264,7 @@ static void capabilities(cJSON *out)
     cJSON_AddNumberToObject(out, "max_request_bytes", LINE_CAPACITY - 1);
     signals_caps(out);
     buses_caps(out);
+    audio_caps(out);
 }
 
 static void state(cJSON *out)
@@ -280,6 +281,7 @@ static void state(cJSON *out)
             }
         }
     }
+    audio_state(resources);
 }
 
 static int first_owned_pin(const char *owner)
@@ -298,7 +300,10 @@ static esp_err_t release(const char *owner)
         return ESP_ERR_NOT_FOUND;
     }
     esp_err_t error = signals_release(owner);
-    return error == ESP_ERR_NOT_FOUND ? buses_release(owner) : error;
+    if (error == ESP_ERR_NOT_FOUND) {
+        error = buses_release(owner);
+    }
+    return error == ESP_ERR_NOT_FOUND ? audio_release(owner) : error;
 }
 
 static void release_all(cJSON *out)
@@ -549,6 +554,10 @@ static void dispatch(const char *cmd, const cJSON *req, cJSON *out)
         check(out, release(string(req, "owner", "")));
     } else if (strcmp(cmd, "reset") == 0) {
         release_all(out);
+    } else if (strncmp(cmd, "i2s.", 4) == 0) {
+        if (!audio_command(cmd, req, out)) {
+            fail(out, "unknown_command", "The requested I2S command is not supported.");
+        }
     } else if (!signals_command(cmd, req, out) && !buses_command(cmd, req, out)) {
         fail(out, "unknown_command", "The requested command is not supported.");
     } else {
@@ -593,7 +602,8 @@ static bool validate_flags(const cJSON *node, const char **invalid)
 {
     static const char *const names[] = {
         "ack_check", "allow_owned", "broadcast", "clear", "cs_high", "half_duplex",
-        "invert_cts", "invert_rts", "invert_rx", "invert_tx", "loopback", "lsb",
+        "invert_bclk", "invert_cts", "invert_mclk", "invert_rts", "invert_rx", "invert_tx",
+        "invert_ws", "loopback", "lsb",
         "multiline_address", "multiline_command", "nack", "no_dummy", "pullup",
         "replace", "three_wire",
     };

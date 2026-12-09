@@ -51,10 +51,20 @@ python -m pip install -r desktop/requirements.txt pyinstaller
 | ADC | ADC1/ADC2 的 14 个 GPIO。12 位单次、平均、最小值、最大值和标准差。有限长度 DMA 波形采集，校准可用时返回毫伏值 |
 | LEDC / MCPWM | 8 路 LEDC、12 路 MCPWM。支持精确计数值和 0%/100% 输出。LEDC 上限 40 MHz（1 位、动态输出的占空比为 50%）。低频测量占空比和频率，高频用计数器测频 |
 | I²C | 2 路高性能主/从控制器以及 1 路低功耗主机。支持 7/10 位地址、扫描、读写、重复起始、原始总线操作、队列和线路状态。高性能主机最高 400 kHz，低功耗主机在本工具中最高 100 kHz |
+| I²S | 3 路 I²S 控制器，支持标准 I²S、TDM 和 PDM。可设置主从、方向、时钟和槽位，按帧读写样本 |
 | SPI | SPI2 和 SPI3 主/从。模式 0–3、位序、位长、多个片选设备、三线、Dual/Quad，SPI2 主机另支持 Octal。支持独立命令/地址/空时钟、可配置收发 DMA 长度和从机队列 |
 | UART | UART1–4 和 LP UART5。波特率、数据位、奇偶与停止位、CTS/RTS、XON/XOFF、独立信号反相、RX 缓冲状态和回环。UART0 供上位机使用 |
 
 I²C 实际接线时共地，SDA 和 SCL 通过适合速率和总线电容的外部电阻上拉。外设引脚按板卡电平规格接线。波特率、GPIO 能力、PWM 频率和分辨率等组合须满足实际硬件约束，芯片驱动无法接受时上位机会显示错误。
+
+### I²S 接线与样本
+
+- 标准 I²S 和 TDM 使用 `BCLK`、`WS` 和数据线。从机的 `BCLK`、`WS` 由外部主机驱动。将本机 `DOUT` 接对端输入，或把对端输出接本机 `DIN`，并共地。仅在对端需要参考时钟时连接 `MCLK`。
+- PDM 使用 `CLK` 和一根数据线。Raw PDM 传输打包后的位流，PCM 模式使用 I²S0 的硬件转换器。可用模式取决于控制器和收发方向。
+- 数据面板按帧收发十六进制样本。每次字节数须是当前 `frame_bytes` 的整数倍。串口适用于联调时按块读写和短时采样，持续音频吞吐量受 115200 波特率控制链路限制。
+- 用标准 I²S 的主机、全双工和内部回环可检查本机收发。示例选择 GPIO10 为 BCLK、GPIO12 为 WS、GPIO13 同时为 DIN 和 DOUT。运行前确认这些引脚空闲且外部电路没有同时驱动它们。
+
+[ESP-IDF 的 ESP32-P4 I²S 参考](https://docs.espressif.com/projects/esp-idf/en/v6.1/esp32p4/api-reference/peripherals/i2s.html)
 
 ## 串口协议
 
@@ -76,6 +86,7 @@ I²C 实际接线时共地，SDA 和 SCL 通过适合速率和总线电容的外
 python tools/smoke.py --port COM23 --rounds 10 --report artifacts/hardware-smoke.json
 python -m tools.ui_smoke --port COM23 --offscreen --rounds 10 --extended --multi-io
 python -m tools.optimization_smoke --port COM23
+python -m tools.i2s_smoke --port COM23 --rounds 10
 ```
 
 固件冒烟脚本需要 `pyserial`，运行时串口由测试脚本独占。报告按用例列出通过数、线上的命令帧数和实际验证边界。
